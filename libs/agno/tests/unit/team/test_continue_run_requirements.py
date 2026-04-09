@@ -1,7 +1,10 @@
 """Tests for Team continue_run helpers (propagation, routing, normalization)."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from agno.run import RunStatus
+from agno.run.team import TeamRunOutput
 from agno.models.response import ToolExecution
 from agno.run.requirement import RunRequirement
 
@@ -660,3 +663,93 @@ class TestAsyncGatherErrorHandling:
                 member_results.append(r)
 
         assert len(member_results) == 0
+
+
+class TestPrepareMemberHitlContinuation:
+    def test_updates_delegate_task_to_members_placeholder_case_insensitively(self):
+        from agno.models.message import Message
+        from agno.team._run import _prepare_member_hitl_continuation
+
+        tool = _make_tool_execution(
+            tool_name="delegate_task_to_members",
+            tool_call_id="tool-1",
+            result="Agent Analyst: Requires human input before continuing.",
+        )
+        run_response = MagicMock()
+        run_response.tools = [tool]
+        run_response.status = RunStatus.paused
+        run_response.content = "paused"
+
+        run_messages = MagicMock()
+        run_messages.messages = [Message(role="tool", content=tool.result, tool_call_id="tool-1")]
+
+        _prepare_member_hitl_continuation(run_response, run_messages, ["[Analyst]: Approved"])
+
+        expected = "Member results after human-in-the-loop resolution:\n[Analyst]: Approved"
+        assert tool.result == expected
+        assert run_messages.messages[0].content == expected
+        assert run_response.status == RunStatus.running
+        assert run_response.content is None
+
+
+class TestContinueRunApprovalResolution:
+    def test_continue_run_dispatch_uses_resolved_admin_approval_without_requirements(self):
+        from agno.team._run import continue_run_dispatch
+
+        team = MagicMock()
+        team.session_id = None
+        team.add_history_to_context = False
+        team.parser_model = None
+        team.initialize_team = MagicMock()
+
+        tool = _make_tool_execution(
+            tool_call_id="tool-1",
+            approval_type="required",
+            requires_confirmation=True,
+        )
+        requirement = RunRequirement(tool)
+        run_response = TeamRunOutput(
+            run_id="run-1",
+            session_id="session-1",
+            requirements=[requirement],
+            tools=[tool],
+        )
+
+        opts = SimpleNamespace(
+            stream=False,
+            stream_events=False,
+            yield_run_output=False,
+            dependencies=None,
+            knowledge_filters=None,
+            metadata=None,
+        )
+        team_session = MagicMock()
+        sentinel = object()
+
+        def _resolve_approval(db, run_id, paused_run_response):
+            paused_run_response.requirements[0].confirm()
+
+        with (
+            patch("agno.team._init._has_async_db", return_value=False),
+            patch("agno.team._init._initialize_session", return_value=("session-1", None)),
+            patch("agno.team._storage._read_or_create_session", return_value=team_session),
+            patch("agno.team._storage._update_metadata"),
+            patch("agno.team._storage._load_session_state", return_value={}),
+            patch("agno.team._run_options.resolve_run_options", return_value=opts),
+            patch("agno.team._response.get_response_format", return_value=None),
+            patch("agno.team._tools._determine_tools_for_model", return_value=[]),
+            patch("agno.team._run._get_continue_run_messages", return_value=MagicMock(messages=[])),
+            patch("agno.team._run._handle_team_tool_call_updates"),
+            patch("agno.team._run._continue_run", return_value=sentinel) as mock_continue,
+            patch("agno.run.approval.check_and_apply_approval_resolution", side_effect=_resolve_approval) as mock_apply,
+        ):
+            result = continue_run_dispatch(
+                team,
+                run_response=run_response,
+                session_id="session-1",
+                stream=False,
+            )
+
+        assert result is sentinel
+        mock_apply.assert_called_once_with(team.db, "run-1", run_response)
+        mock_continue.assert_called_once()
